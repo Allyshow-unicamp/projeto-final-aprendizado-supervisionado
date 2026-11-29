@@ -453,6 +453,7 @@ def plot_interpretability_mdi_mda(
     X_test: pd.DataFrame,
     y_test: pd.Series,
     save_path: Path | str = FIGURES_DIR / "fig6_interpretabilidade_mdi_mda.png",
+    mdi_model_name: str | None = None,
 ) -> Path:
     """Compara Top 10 atributos via MDI vs. MDA no modelo campeão vs. |beta_j| da LogReg L2."""
     set_global_seed(RANDOM_SEED)
@@ -465,11 +466,45 @@ def plot_interpretability_mdi_mda(
     X_test_proc = prep.transform(X_test)
     y_test_arr = y_test.to_numpy().astype(int)
 
-    # 1. MDI (feature_importances_ do campeão)
-    mdi_values = np.asarray(champ_model.feature_importances_, dtype=np.float64)
+    # 1. MDI (feature_importances_ do campeão ou do melhor modelo baseado em árvores)
+    if mdi_model_name is None:
+        if hasattr(champ_model, "feature_importances_"):
+            mdi_model_name = champion_name
+        else:
+            preferred_tree_order = ["XGBoost", "RandomForest", "CART_Podada", "CART_Sem_Poda"]
+            candidates = [
+                m for m in preferred_tree_order if m in fitted_models
+            ] + [m for m in fitted_models if m not in preferred_tree_order]
+            mdi_model_name = next(
+                (
+                    m
+                    for m in candidates
+                    if hasattr(fitted_models[m].named_steps["model"], "feature_importances_")
+                ),
+                None,
+            )
+            if mdi_model_name is None:
+                raise ValueError(
+                    "Nenhum modelo ajustado possui o atributo 'feature_importances_' para cálculo de MDI."
+                )
+
+    mdi_pipe = fitted_models[mdi_model_name]
+    mdi_prep = mdi_pipe.named_steps["preprocessor"]
+    mdi_model = mdi_pipe.named_steps["model"]
+    mdi_feature_names = np.array(mdi_prep.get_feature_names_out())
+    if mdi_model_name != champion_name:
+        print(
+            f"[Interpretabilidade] '{champion_name}' não possui feature_importances_ (MDI); "
+            f"usando '{mdi_model_name}' para MDI e '{champion_name}' para MDA."
+        )
+    mdi_values = np.asarray(mdi_model.feature_importances_, dtype=np.float64)
     mdi_top_idx = np.argsort(mdi_values)[-10:]
 
     # 2. MDA (Permutation Importance no teste transformado)
+    is_cuda_model = DEVICE == "cuda" and (
+        getattr(champ_model, "device", None) == "cuda"
+        or champion_name in {"XGBoost", "MLP_PyTorch"}
+    )
     perm = permutation_importance(
         champ_model,
         X_test_proc,
@@ -477,7 +512,7 @@ def plot_interpretability_mdi_mda(
         scoring="average_precision",
         n_repeats=15,
         random_state=RANDOM_SEED,
-        n_jobs=1 if DEVICE == "cuda" and champion_name == "XGBoost" else -2,
+        n_jobs=1 if is_cuda_model else -2,
     )
     mda_means = perm.importances_mean
     mda_stds = perm.importances_std
@@ -495,13 +530,18 @@ def plot_interpretability_mdi_mda(
 
     # Painel (a): MDI
     axes[0].barh(
-        feature_names[mdi_top_idx],
+        mdi_feature_names[mdi_top_idx],
         mdi_values[mdi_top_idx],
         color="#2b5c8f",
         edgecolor="black",
         linewidth=0.6,
     )
-    axes[0].set_title(f"(a) MDI — {champion_name}\n(Top 10 Atributos)", fontsize=12, fontweight="bold")
+    mdi_subtitle = (
+        "(Top 10 Atributos)"
+        if mdi_model_name == champion_name
+        else "(Melhor Modelo de Árvore — Top 10)"
+    )
+    axes[0].set_title(f"(a) MDI — {mdi_model_name}\n{mdi_subtitle}", fontsize=12, fontweight="bold")
     axes[0].set_xlabel("Importância por Impureza / Ganho", fontsize=11)
 
     # Painel (b): MDA
@@ -537,12 +577,17 @@ def plot_interpretability_mdi_mda(
     )
     axes[2].set_xlabel("Magnitude do Coeficiente Padronizado |β_j|", fontsize=11)
 
-    fig.suptitle(
-        f"Interpretabilidade Global: MDI vs. MDA ({champion_name}) vs. Coeficientes Lineares (LogReg L2)",
-        fontsize=14,
-        fontweight="bold",
-        y=0.99,
-    )
+    if mdi_model_name == champion_name:
+        suptitle = (
+            f"Interpretabilidade Global: MDI vs. MDA ({champion_name}) "
+            f"vs. Coeficientes Lineares (LogReg L2)"
+        )
+    else:
+        suptitle = (
+            f"Interpretabilidade Global: MDI ({mdi_model_name}) vs. MDA ({champion_name}) "
+            f"vs. Coeficientes Lineares (LogReg L2)"
+        )
+    fig.suptitle(suptitle, fontsize=14, fontweight="bold", y=0.99)
     plt.tight_layout(rect=[0, 0, 1, 0.94])
 
     save_path = Path(save_path)
@@ -636,8 +681,16 @@ def run_phase3(
     )
     bayes_df = compute_bayes_decision(test_probs=test_probs, y_test=y_test)
 
-    # Modelo campeão por PR-AUC no teste (dentre modelos com feature_importances_ para MDI)
+    # Modelo campeão por PR-AUC no teste; para MDI, usa o melhor modelo com feature_importances_
     champion_name = str(results_df.iloc[0]["Modelo"])
+    mdi_model_name = next(
+        (
+            str(m)
+            for m in results_df["Modelo"]
+            if hasattr(fitted_models[str(m)].named_steps["model"], "feature_importances_")
+        ),
+        None,
+    )
     print(f"\n[Modelo Campeão no Teste] {champion_name} (PR-AUC = {results_df.iloc[0]['PR-AUC']:.4f})")
 
     plot_roc_pr_curves(test_probs=test_probs, y_test=y_test)
@@ -654,6 +707,7 @@ def run_phase3(
         champion_name=champion_name,
         X_test=X_test,
         y_test=y_test,
+        mdi_model_name=mdi_model_name,
     )
     plot_pdp_top_features(
         fitted_models=fitted_models,
@@ -663,6 +717,7 @@ def run_phase3(
 
     return {
         "champion": champion_name,
+        "mdi_model": mdi_model_name,
         "test_results": results_df,
         "bayes_decision": bayes_df,
     }

@@ -127,8 +127,12 @@ class PyTorchMLPClassifier(ClassifierMixin, BaseEstimator):
             drop_last=False,
         )
 
+        X_tr_t = torch.from_numpy(X_tr).to(torch_device)
+        y_tr_t = torch.from_numpy(y_tr).to(torch_device)
         X_val_t = torch.from_numpy(X_val).to(torch_device)
         y_val_t = torch.from_numpy(y_val).to(torch_device)
+        y_tr_int = y_tr.astype(int)
+        y_val_int = y_val.astype(int)
 
         model = _MLPNet(
             in_features=self.n_features_in_,
@@ -147,6 +151,7 @@ class PyTorchMLPClassifier(ClassifierMixin, BaseEstimator):
         best_state: dict[str, torch.Tensor] | None = None
         best_epoch = 0
         no_improve = 0
+        history: list[dict[str, float | int]] = []
 
         for epoch in range(1, self.max_epochs + 1):
             model.train()
@@ -163,8 +168,25 @@ class PyTorchMLPClassifier(ClassifierMixin, BaseEstimator):
 
             model.eval()
             with torch.no_grad():
+                tr_logits = model(X_tr_t)
+                tr_loss = float(criterion(tr_logits, y_tr_t).item())
+                tr_probs = torch.sigmoid(tr_logits).cpu().numpy()
+                tr_pr_auc = float(average_precision_score(y_tr_int, tr_probs))
+
                 val_logits = model(X_val_t)
                 val_loss = float(criterion(val_logits, y_val_t).item())
+                val_probs = torch.sigmoid(val_logits).cpu().numpy()
+                val_pr_auc = float(average_precision_score(y_val_int, val_probs))
+
+            history.append(
+                {
+                    "epoch": epoch,
+                    "train_loss": tr_loss,
+                    "val_loss": val_loss,
+                    "train_pr_auc": tr_pr_auc,
+                    "val_pr_auc": val_pr_auc,
+                }
+            )
 
             if val_loss < best_val_loss - 1e-5:
                 best_val_loss = val_loss
@@ -184,6 +206,7 @@ class PyTorchMLPClassifier(ClassifierMixin, BaseEstimator):
         self.model_ = model
         self.best_epoch_ = best_epoch
         self.best_val_loss_ = best_val_loss
+        self.history_ = history
         return self
 
     def predict_proba(self, X: np.ndarray) -> np.ndarray:
@@ -224,6 +247,91 @@ def _sync_if_cuda(is_gpu: bool) -> None:
         torch.cuda.synchronize()
 
 
+def build_default_model_pipelines() -> dict[str, tuple[Pipeline, bool]]:
+    """Retorna pipelines com hiperparâmetros padrão (sem otimização) e flag is_gpu."""
+    return {
+        "LogReg_L2": (
+            _make_pipeline(
+                LogisticRegression(l1_ratio=0.0, max_iter=1000, random_state=RANDOM_SEED)
+            ),
+            False,
+        ),
+        "LogReg_L1": (
+            _make_pipeline(
+                LogisticRegression(
+                    l1_ratio=1.0,
+                    solver="saga",
+                    max_iter=2000,
+                    random_state=RANDOM_SEED,
+                )
+            ),
+            False,
+        ),
+        "CART_Podada": (
+            _make_pipeline(DecisionTreeClassifier(random_state=RANDOM_SEED)),
+            False,
+        ),
+        "LinearSVC_Calibrado": (
+            _make_pipeline(
+                CalibratedClassifierCV(
+                    estimator=LinearSVC(random_state=RANDOM_SEED, max_iter=3000),
+                    method="sigmoid",
+                    cv=5,
+                )
+            ),
+            False,
+        ),
+        "MLP_PyTorch": (
+            _make_pipeline(
+                PyTorchMLPClassifier(
+                    hidden_dims=(64, 32),
+                    lr=1e-3,
+                    weight_decay=1e-4,
+                    dropout=0.15,
+                    batch_size=256,
+                    max_epochs=60,
+                    patience=8,
+                    device=DEVICE,
+                    random_state=RANDOM_SEED,
+                )
+            ),
+            True,
+        ),
+        "RandomForest": (
+            _make_pipeline(RandomForestClassifier(random_state=RANDOM_SEED, n_jobs=1)),
+            False,
+        ),
+        "XGBoost": (
+            _make_pipeline(
+                XGBClassifier(
+                    tree_method="hist",
+                    device=DEVICE,
+                    eval_metric="aucpr",
+                    random_state=RANDOM_SEED,
+                )
+            ),
+            True,
+        ),
+    }
+
+
+def _extract_search_metadata(
+    search: GridSearchCV | RandomizedSearchCV,
+    model_name: str,
+    n_splits: int = 5,
+) -> tuple[list[float], float, pd.DataFrame]:
+    """Extrai pontuações por fold do melhor candidato e DataFrame completo do cv_results_."""
+    cv_df = pd.DataFrame(search.cv_results_).copy()
+    best_idx = int(search.best_index_)
+    fold_scores = [float(cv_df.loc[best_idx, f"split{k}_test_score"]) for k in range(n_splits)]
+    std_score = float(cv_df.loc[best_idx, "std_test_score"])
+
+    cv_df.insert(0, "modelo", model_name)
+    cv_df.insert(1, "trial", np.arange(1, len(cv_df) + 1))
+    cv_df["params_json"] = cv_df["params"].apply(lambda p: json.dumps(p, ensure_ascii=False, sort_keys=True))
+    return fold_scores, std_score, cv_df
+
+
 def train_and_select_models(
     X_dev: pd.DataFrame,
     y_dev: pd.Series,
@@ -237,6 +345,7 @@ def train_and_select_models(
 
     results: dict[str, dict[str, Any]] = {}
     summary_rows: list[dict[str, Any]] = []
+    search_frames: list[pd.DataFrame] = []
 
     print("=" * 72)
     print("FASE 2 — OTIMIZAÇÃO DE MODELOS (5-FOLD CV, SCORING = PR-AUC)")
@@ -256,16 +365,21 @@ def train_and_select_models(
     )
     lr_l2_search.fit(X_dev, y_dev)
     t_lr_l2 = time.perf_counter() - t0
+    lr_l2_folds, lr_l2_std, lr_l2_cv_df = _extract_search_metadata(lr_l2_search, "LogReg_L2")
+    search_frames.append(lr_l2_cv_df)
     results["LogReg_L2"] = {
         "family": "Linear (GLM)",
         "estimator": lr_l2_search.best_estimator_,
         "best_params": lr_l2_search.best_params_,
         "cv_pr_auc": float(lr_l2_search.best_score_),
+        "cv_pr_auc_std": lr_l2_std,
+        "cv_fold_scores": lr_l2_folds,
+        "cv_results": lr_l2_cv_df,
         "device": "CPU",
         "search_time_s": t_lr_l2,
     }
     print(
-        f"[1/8] LogReg L2 (CPU)           | CV PR-AUC = {lr_l2_search.best_score_:.4f} "
+        f"[1/8] LogReg L2 (CPU)           | CV PR-AUC = {lr_l2_search.best_score_:.4f} ± {lr_l2_std:.4f} "
         f"| params={lr_l2_search.best_params_} | {t_lr_l2:.1f}s"
     )
 
@@ -288,16 +402,21 @@ def train_and_select_models(
     )
     lr_l1_search.fit(X_dev, y_dev)
     t_lr_l1 = time.perf_counter() - t0
+    lr_l1_folds, lr_l1_std, lr_l1_cv_df = _extract_search_metadata(lr_l1_search, "LogReg_L1")
+    search_frames.append(lr_l1_cv_df)
     results["LogReg_L1"] = {
         "family": "Linear (GLM)",
         "estimator": lr_l1_search.best_estimator_,
         "best_params": lr_l1_search.best_params_,
         "cv_pr_auc": float(lr_l1_search.best_score_),
+        "cv_pr_auc_std": lr_l1_std,
+        "cv_fold_scores": lr_l1_folds,
+        "cv_results": lr_l1_cv_df,
         "device": "CPU",
         "search_time_s": t_lr_l1,
     }
     print(
-        f"[2/8] LogReg L1 (CPU)           | CV PR-AUC = {lr_l1_search.best_score_:.4f} "
+        f"[2/8] LogReg L1 (CPU)           | CV PR-AUC = {lr_l1_search.best_score_:.4f} ± {lr_l1_std:.4f} "
         f"| params={lr_l1_search.best_params_} | {t_lr_l1:.1f}s"
     )
 
@@ -319,6 +438,8 @@ def train_and_select_models(
     t_cart_unpruned = time.perf_counter() - t0
     train_pr = float(np.mean(cart_cv["train_average_precision"]))
     val_pr = float(np.mean(cart_cv["test_average_precision"]))
+    val_pr_std = float(np.std(cart_cv["test_average_precision"]))
+    cart_unpruned_folds = [float(s) for s in cart_cv["test_average_precision"]]
     train_ll = float(-np.mean(cart_cv["train_neg_log_loss"]))
     val_ll = float(-np.mean(cart_cv["test_neg_log_loss"]))
     results["CART_Sem_Poda"] = {
@@ -326,6 +447,8 @@ def train_and_select_models(
         "estimator": cart_unpruned_pipe,
         "best_params": {"model__max_depth": None},
         "cv_pr_auc": val_pr,
+        "cv_pr_auc_std": val_pr_std,
+        "cv_fold_scores": cart_unpruned_folds,
         "train_pr_auc": train_pr,
         "train_log_loss": train_ll,
         "val_log_loss": val_ll,
@@ -333,7 +456,7 @@ def train_and_select_models(
         "search_time_s": t_cart_unpruned,
     }
     print(
-        f"[3/8] CART Sem Poda (CPU)       | CV PR-AUC = {val_pr:.4f} "
+        f"[3/8] CART Sem Poda (CPU)       | CV PR-AUC = {val_pr:.4f} ± {val_pr_std:.4f} "
         f"(Treino={train_pr:.4f}, Gap={train_pr - val_pr:.4f}, Val LogLoss={val_ll:.4f}) "
         f"| {t_cart_unpruned:.1f}s"
     )
@@ -353,16 +476,23 @@ def train_and_select_models(
     )
     cart_pruned_search.fit(X_dev, y_dev)
     t_cart_pruned = time.perf_counter() - t0
+    cart_p_folds, cart_p_std, cart_p_cv_df = _extract_search_metadata(
+        cart_pruned_search, "CART_Podada"
+    )
+    search_frames.append(cart_p_cv_df)
     results["CART_Podada"] = {
         "family": "Árvore (CART)",
         "estimator": cart_pruned_search.best_estimator_,
         "best_params": cart_pruned_search.best_params_,
         "cv_pr_auc": float(cart_pruned_search.best_score_),
+        "cv_pr_auc_std": cart_p_std,
+        "cv_fold_scores": cart_p_folds,
+        "cv_results": cart_p_cv_df,
         "device": "CPU",
         "search_time_s": t_cart_pruned,
     }
     print(
-        f"[4/8] CART Podada (CPU)         | CV PR-AUC = {cart_pruned_search.best_score_:.4f} "
+        f"[4/8] CART Podada (CPU)         | CV PR-AUC = {cart_pruned_search.best_score_:.4f} ± {cart_p_std:.4f} "
         f"| params={cart_pruned_search.best_params_} | {t_cart_pruned:.1f}s"
     )
 
@@ -384,16 +514,21 @@ def train_and_select_models(
     )
     svc_search.fit(X_dev, y_dev)
     t_svc = time.perf_counter() - t0
+    svc_folds, svc_std, svc_cv_df = _extract_search_metadata(svc_search, "LinearSVC_Calibrado")
+    search_frames.append(svc_cv_df)
     results["LinearSVC_Calibrado"] = {
         "family": "Margem Máxima (SVM)",
         "estimator": svc_search.best_estimator_,
         "best_params": svc_search.best_params_,
         "cv_pr_auc": float(svc_search.best_score_),
+        "cv_pr_auc_std": svc_std,
+        "cv_fold_scores": svc_folds,
+        "cv_results": svc_cv_df,
         "device": "CPU",
         "search_time_s": t_svc,
     }
     print(
-        f"[5/8] LinearSVC Calibrado (CPU) | CV PR-AUC = {svc_search.best_score_:.4f} "
+        f"[5/8] LinearSVC Calibrado (CPU) | CV PR-AUC = {svc_search.best_score_:.4f} ± {svc_std:.4f} "
         f"| params={svc_search.best_params_} | {t_svc:.1f}s"
     )
 
@@ -424,17 +559,25 @@ def train_and_select_models(
     mlp_search.fit(X_dev, y_dev)
     _sync_if_cuda(True)
     t_mlp = time.perf_counter() - t0
+    mlp_folds, mlp_std, mlp_cv_df = _extract_search_metadata(mlp_search, "MLP_PyTorch")
+    search_frames.append(mlp_cv_df)
+    mlp_best_model: PyTorchMLPClassifier = mlp_search.best_estimator_.named_steps["model"]
     results["MLP_PyTorch"] = {
         "family": "Rede Neural (MLP)",
         "estimator": mlp_search.best_estimator_,
         "best_params": mlp_search.best_params_,
         "cv_pr_auc": float(mlp_search.best_score_),
+        "cv_pr_auc_std": mlp_std,
+        "cv_fold_scores": mlp_folds,
+        "cv_results": mlp_cv_df,
+        "mlp_history": list(mlp_best_model.history_),
+        "mlp_best_epoch": int(mlp_best_model.best_epoch_),
         "device": DEVICE.upper(),
         "search_time_s": t_mlp,
     }
     print(
-        f"[6/8] MLP PyTorch ({DEVICE.upper():4s})        | CV PR-AUC = {mlp_search.best_score_:.4f} "
-        f"| params={mlp_search.best_params_} | {t_mlp:.1f}s"
+        f"[6/8] MLP PyTorch ({DEVICE.upper():4s})        | CV PR-AUC = {mlp_search.best_score_:.4f} ± {mlp_std:.4f} "
+        f"| best_epoch={mlp_best_model.best_epoch_} | params={mlp_search.best_params_} | {t_mlp:.1f}s"
     )
 
     # 7. Ensemble Bagging: Random Forest (CPU)
@@ -455,16 +598,21 @@ def train_and_select_models(
     )
     rf_search.fit(X_dev, y_dev)
     t_rf = time.perf_counter() - t0
+    rf_folds, rf_std, rf_cv_df = _extract_search_metadata(rf_search, "RandomForest")
+    search_frames.append(rf_cv_df)
     results["RandomForest"] = {
         "family": "Ensemble (Bagging)",
         "estimator": rf_search.best_estimator_,
         "best_params": rf_search.best_params_,
         "cv_pr_auc": float(rf_search.best_score_),
+        "cv_pr_auc_std": rf_std,
+        "cv_fold_scores": rf_folds,
+        "cv_results": rf_cv_df,
         "device": "CPU",
         "search_time_s": t_rf,
     }
     print(
-        f"[7/8] RandomForest (CPU)        | CV PR-AUC = {rf_search.best_score_:.4f} "
+        f"[7/8] RandomForest (CPU)        | CV PR-AUC = {rf_search.best_score_:.4f} ± {rf_std:.4f} "
         f"| params={rf_search.best_params_} | {t_rf:.1f}s"
     )
 
@@ -496,19 +644,25 @@ def train_and_select_models(
     xgb_search.fit(X_dev, y_dev)
     _sync_if_cuda(True)
     t_xgb = time.perf_counter() - t0
+    xgb_folds, xgb_std, xgb_cv_df = _extract_search_metadata(xgb_search, "XGBoost")
+    search_frames.append(xgb_cv_df)
     results["XGBoost"] = {
         "family": "Ensemble (Boosting)",
         "estimator": xgb_search.best_estimator_,
         "best_params": xgb_search.best_params_,
         "cv_pr_auc": float(xgb_search.best_score_),
+        "cv_pr_auc_std": xgb_std,
+        "cv_fold_scores": xgb_folds,
+        "cv_results": xgb_cv_df,
         "device": DEVICE.upper(),
         "search_time_s": t_xgb,
     }
     print(
-        f"[8/8] XGBoost ({DEVICE.upper():4s})            | CV PR-AUC = {xgb_search.best_score_:.4f} "
+        f"[8/8] XGBoost ({DEVICE.upper():4s})            | CV PR-AUC = {xgb_search.best_score_:.4f} ± {xgb_std:.4f} "
         f"| params={xgb_search.best_params_} | {t_xgb:.1f}s"
     )
 
+    fold_rows: list[dict[str, Any]] = []
     for model_name, info in results.items():
         summary_rows.append(
             {
@@ -516,20 +670,47 @@ def train_and_select_models(
                 "familia": info["family"],
                 "dispositivo": info["device"],
                 "cv_pr_auc": round(info["cv_pr_auc"], 6),
+                "cv_pr_auc_std": round(info["cv_pr_auc_std"], 6),
                 "tempo_busca_s": round(info["search_time_s"], 2),
                 "melhores_hiperparametros": json.dumps(info["best_params"], ensure_ascii=False),
             }
         )
+        fold_row: dict[str, Any] = {
+            "modelo": model_name,
+            "familia": info["family"],
+        }
+        for idx, score in enumerate(info["cv_fold_scores"], start=1):
+            fold_row[f"fold_{idx}"] = round(score, 6)
+        fold_row["media"] = round(info["cv_pr_auc"], 6)
+        fold_row["desvio_padrao"] = round(info["cv_pr_auc_std"], 6)
+        fold_rows.append(fold_row)
 
     save_dir = Path(save_dir)
     save_dir.mkdir(parents=True, exist_ok=True)
     summary_df = pd.DataFrame(summary_rows).sort_values("cv_pr_auc", ascending=False)
     csv_path = save_dir / "cv_model_selection.csv"
     json_path = save_dir / "cv_model_selection.json"
+    folds_path = save_dir / "cv_folds_scores.csv"
+    search_path = save_dir / "hyperparameter_search.csv"
+    mlp_hist_path = save_dir / "mlp_training_history.csv"
+
     summary_df.to_csv(csv_path, index=False)
 
+    folds_df = pd.DataFrame(fold_rows).sort_values("media", ascending=False)
+    folds_df.to_csv(folds_path, index=False)
+
+    all_search_df = pd.concat(search_frames, ignore_index=True)
+    if "params" in all_search_df.columns:
+        all_search_df = all_search_df.drop(columns=["params"])
+    all_search_df.to_csv(search_path, index=False)
+
+    mlp_hist_df = pd.DataFrame(results["MLP_PyTorch"]["mlp_history"])
+    mlp_hist_df["best_epoch"] = results["MLP_PyTorch"]["mlp_best_epoch"]
+    mlp_hist_df.to_csv(mlp_hist_path, index=False)
+
+    excluded_keys = {"estimator", "cv_results"}
     json_payload = {
-        name: {k: v for k, v in info.items() if k != "estimator"}
+        name: {k: v for k, v in info.items() if k not in excluded_keys}
         for name, info in results.items()
     }
     with json_path.open("w", encoding="utf-8") as f:
@@ -538,6 +719,9 @@ def train_and_select_models(
     print("-" * 72)
     print(f"[Salvo] {csv_path}")
     print(f"[Salvo] {json_path}")
+    print(f"[Salvo] {folds_path}")
+    print(f"[Salvo] {search_path}")
+    print(f"[Salvo] {mlp_hist_path}")
     return results
 
 

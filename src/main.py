@@ -26,6 +26,7 @@ from src.preprocessing import (
     run_sanity_gate,
     split_dev_test,
 )
+from src.visualization import run_visualizations
 
 
 def main() -> None:
@@ -68,6 +69,14 @@ def main() -> None:
         y_dev=y_dev,
         X_test=X_test,
         y_test=y_test,
+    )
+
+    # Fase 4: Visualizações complementares (treinamento, folds, otimização e fronteira de Pareto)
+    run_visualizations(
+        models_results=models_results,
+        test_results_df=phase3_summary["test_results"],
+        X_dev=X_dev,
+        y_dev=y_dev,
     )
 
     elapsed = time.perf_counter() - t_total

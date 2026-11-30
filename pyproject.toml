@@ -1,12 +1,10 @@
 [project]
-name = "mc886-supervised-project"
+name = "mc846-supervised-project"
 version = "0.1.0"
-description = "Projeto Final de Aprendizado de Máquina Supervisionado — MC886 (UNICAMP)"
+description = "Projeto Final de Aprendizado de Máquina Supervisionado — MC846 (UNICAMP)"
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
-    "ipykernel>=6.29.0",
-    "lightgbm>=4.3.0",
     "matplotlib>=3.8.0",
     "numpy>=1.26.0",
     "pandas>=2.2.0",
@@ -19,6 +17,7 @@ dependencies = [
 
 [dependency-groups]
 dev = [
+    "ipykernel>=6.29.0",
     "jupyterlab>=4.1.0",
 ]
 

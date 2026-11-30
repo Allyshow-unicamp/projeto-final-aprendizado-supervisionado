@@ -36,14 +36,20 @@ from xgboost import XGBClassifier
 
 from src.device import DEVICE, RANDOM_SEED, get_n_jobs, print_device_info, set_global_seed
 from src.preprocessing import (
+    CATEGORICAL_FEATURES,
+    CONTINUOUS_FEATURES,
     DATA_PATH,
     FIGURES_DIR,
     METRICS_DIR,
+    ORDINAL_FEATURES,
     build_preprocessor,
     get_cv_splitter,
     load_and_clean_data,
     split_dev_test,
 )
+from sklearn.compose import ColumnTransformer
+from sklearn.metrics import brier_score_loss, confusion_matrix, roc_auc_score
+from sklearn.preprocessing import FunctionTransformer, OneHotEncoder, StandardScaler
 
 
 class _MLPNet(nn.Module):
@@ -319,17 +325,22 @@ def _extract_search_metadata(
     search: GridSearchCV | RandomizedSearchCV,
     model_name: str,
     n_splits: int = 5,
-) -> tuple[list[float], float, pd.DataFrame]:
-    """Extrai pontuações por fold do melhor candidato e DataFrame completo do cv_results_."""
+) -> tuple[list[float], float, float, pd.DataFrame]:
+    """Extrai pontuações por fold, PR-AUC de treino e DataFrame completo do cv_results_."""
     cv_df = pd.DataFrame(search.cv_results_).copy()
     best_idx = int(search.best_index_)
     fold_scores = [float(cv_df.loc[best_idx, f"split{k}_test_score"]) for k in range(n_splits)]
     std_score = float(cv_df.loc[best_idx, "std_test_score"])
+    train_score = (
+        float(cv_df.loc[best_idx, "mean_train_score"])
+        if "mean_train_score" in cv_df.columns
+        else float("nan")
+    )
 
     cv_df.insert(0, "modelo", model_name)
     cv_df.insert(1, "trial", np.arange(1, len(cv_df) + 1))
     cv_df["params_json"] = cv_df["params"].apply(lambda p: json.dumps(p, ensure_ascii=False, sort_keys=True))
-    return fold_scores, std_score, cv_df
+    return fold_scores, std_score, train_score, cv_df
 
 
 def train_and_select_models(
@@ -360,17 +371,19 @@ def train_and_select_models(
         param_grid={"model__C": [0.001, 0.01, 0.1, 1.0, 10.0]},
         scoring="average_precision",
         cv=cv,
+        return_train_score=True,
         n_jobs=cpu_jobs,
         refit=True,
     )
     lr_l2_search.fit(X_dev, y_dev)
     t_lr_l2 = time.perf_counter() - t0
-    lr_l2_folds, lr_l2_std, lr_l2_cv_df = _extract_search_metadata(lr_l2_search, "LogReg_L2")
+    lr_l2_folds, lr_l2_std, lr_l2_train, lr_l2_cv_df = _extract_search_metadata(lr_l2_search, "LogReg_L2")
     search_frames.append(lr_l2_cv_df)
     results["LogReg_L2"] = {
         "family": "Linear (GLM)",
         "estimator": lr_l2_search.best_estimator_,
         "best_params": lr_l2_search.best_params_,
+        "train_pr_auc": lr_l2_train,
         "cv_pr_auc": float(lr_l2_search.best_score_),
         "cv_pr_auc_std": lr_l2_std,
         "cv_fold_scores": lr_l2_folds,
@@ -380,7 +393,7 @@ def train_and_select_models(
     }
     print(
         f"[1/8] LogReg L2 (CPU)           | CV PR-AUC = {lr_l2_search.best_score_:.4f} ± {lr_l2_std:.4f} "
-        f"| params={lr_l2_search.best_params_} | {t_lr_l2:.1f}s"
+        f"(Treino={lr_l2_train:.4f}) | params={lr_l2_search.best_params_} | {t_lr_l2:.1f}s"
     )
 
     # 2. Família 1: Regressão Logística L1 (CPU)
@@ -397,17 +410,19 @@ def train_and_select_models(
         param_grid={"model__C": [0.01, 0.1, 1.0, 10.0]},
         scoring="average_precision",
         cv=cv,
+        return_train_score=True,
         n_jobs=cpu_jobs,
         refit=True,
     )
     lr_l1_search.fit(X_dev, y_dev)
     t_lr_l1 = time.perf_counter() - t0
-    lr_l1_folds, lr_l1_std, lr_l1_cv_df = _extract_search_metadata(lr_l1_search, "LogReg_L1")
+    lr_l1_folds, lr_l1_std, lr_l1_train, lr_l1_cv_df = _extract_search_metadata(lr_l1_search, "LogReg_L1")
     search_frames.append(lr_l1_cv_df)
     results["LogReg_L1"] = {
         "family": "Linear (GLM)",
         "estimator": lr_l1_search.best_estimator_,
         "best_params": lr_l1_search.best_params_,
+        "train_pr_auc": lr_l1_train,
         "cv_pr_auc": float(lr_l1_search.best_score_),
         "cv_pr_auc_std": lr_l1_std,
         "cv_fold_scores": lr_l1_folds,
@@ -417,7 +432,7 @@ def train_and_select_models(
     }
     print(
         f"[2/8] LogReg L1 (CPU)           | CV PR-AUC = {lr_l1_search.best_score_:.4f} ± {lr_l1_std:.4f} "
-        f"| params={lr_l1_search.best_params_} | {t_lr_l1:.1f}s"
+        f"(Treino={lr_l1_train:.4f}) | params={lr_l1_search.best_params_} | {t_lr_l1:.1f}s"
     )
 
     # 3. Família 2: Árvore CART sem poda (CPU — registro explícito de overfitting)
@@ -466,17 +481,18 @@ def train_and_select_models(
     cart_pruned_search = GridSearchCV(
         estimator=_make_pipeline(DecisionTreeClassifier(random_state=RANDOM_SEED)),
         param_grid={
-            "model__max_depth": [3, 5, 8, 12],
-            "model__min_samples_leaf": [10, 50, 100],
+            "model__max_depth": [3, 5, 8, 12, 16],
+            "model__min_samples_leaf": [10, 50, 100, 150],
         },
         scoring="average_precision",
         cv=cv,
+        return_train_score=True,
         n_jobs=cpu_jobs,
         refit=True,
     )
     cart_pruned_search.fit(X_dev, y_dev)
     t_cart_pruned = time.perf_counter() - t0
-    cart_p_folds, cart_p_std, cart_p_cv_df = _extract_search_metadata(
+    cart_p_folds, cart_p_std, cart_p_train, cart_p_cv_df = _extract_search_metadata(
         cart_pruned_search, "CART_Podada"
     )
     search_frames.append(cart_p_cv_df)
@@ -484,6 +500,7 @@ def train_and_select_models(
         "family": "Árvore (CART)",
         "estimator": cart_pruned_search.best_estimator_,
         "best_params": cart_pruned_search.best_params_,
+        "train_pr_auc": cart_p_train,
         "cv_pr_auc": float(cart_pruned_search.best_score_),
         "cv_pr_auc_std": cart_p_std,
         "cv_fold_scores": cart_p_folds,
@@ -493,7 +510,7 @@ def train_and_select_models(
     }
     print(
         f"[4/8] CART Podada (CPU)         | CV PR-AUC = {cart_pruned_search.best_score_:.4f} ± {cart_p_std:.4f} "
-        f"| params={cart_pruned_search.best_params_} | {t_cart_pruned:.1f}s"
+        f"(Treino={cart_p_train:.4f}) | params={cart_pruned_search.best_params_} | {t_cart_pruned:.1f}s"
     )
 
     # 5. Família 3: LinearSVC calibrado via Platt Scaling (CPU)
@@ -509,17 +526,19 @@ def train_and_select_models(
         param_grid={"model__estimator__C": [0.01, 0.1, 1.0, 10.0]},
         scoring="average_precision",
         cv=cv,
+        return_train_score=True,
         n_jobs=cpu_jobs,
         refit=True,
     )
     svc_search.fit(X_dev, y_dev)
     t_svc = time.perf_counter() - t0
-    svc_folds, svc_std, svc_cv_df = _extract_search_metadata(svc_search, "LinearSVC_Calibrado")
+    svc_folds, svc_std, svc_train, svc_cv_df = _extract_search_metadata(svc_search, "LinearSVC_Calibrado")
     search_frames.append(svc_cv_df)
     results["LinearSVC_Calibrado"] = {
         "family": "Margem Máxima (SVM)",
         "estimator": svc_search.best_estimator_,
         "best_params": svc_search.best_params_,
+        "train_pr_auc": svc_train,
         "cv_pr_auc": float(svc_search.best_score_),
         "cv_pr_auc_std": svc_std,
         "cv_fold_scores": svc_folds,
@@ -529,10 +548,10 @@ def train_and_select_models(
     }
     print(
         f"[5/8] LinearSVC Calibrado (CPU) | CV PR-AUC = {svc_search.best_score_:.4f} ± {svc_std:.4f} "
-        f"| params={svc_search.best_params_} | {t_svc:.1f}s"
+        f"(Treino={svc_train:.4f}) | params={svc_search.best_params_} | {t_svc:.1f}s"
     )
 
-    # 6. Família 3: MLP em PyTorch CUDA (GPU com fallback CPU)
+    # 6. Família 4: MLP em PyTorch CUDA (GPU com fallback CPU)
     _sync_if_cuda(True)
     t0 = time.perf_counter()
     mlp_search = GridSearchCV(
@@ -553,19 +572,21 @@ def train_and_select_models(
         },
         scoring="average_precision",
         cv=cv,
+        return_train_score=True,
         n_jobs=gpu_jobs,
         refit=True,
     )
     mlp_search.fit(X_dev, y_dev)
     _sync_if_cuda(True)
     t_mlp = time.perf_counter() - t0
-    mlp_folds, mlp_std, mlp_cv_df = _extract_search_metadata(mlp_search, "MLP_PyTorch")
+    mlp_folds, mlp_std, mlp_train, mlp_cv_df = _extract_search_metadata(mlp_search, "MLP_PyTorch")
     search_frames.append(mlp_cv_df)
     mlp_best_model: PyTorchMLPClassifier = mlp_search.best_estimator_.named_steps["model"]
     results["MLP_PyTorch"] = {
         "family": "Rede Neural (MLP)",
         "estimator": mlp_search.best_estimator_,
         "best_params": mlp_search.best_params_,
+        "train_pr_auc": mlp_train,
         "cv_pr_auc": float(mlp_search.best_score_),
         "cv_pr_auc_std": mlp_std,
         "cv_fold_scores": mlp_folds,
@@ -577,7 +598,7 @@ def train_and_select_models(
     }
     print(
         f"[6/8] MLP PyTorch ({DEVICE.upper():4s})        | CV PR-AUC = {mlp_search.best_score_:.4f} ± {mlp_std:.4f} "
-        f"| best_epoch={mlp_best_model.best_epoch_} | params={mlp_search.best_params_} | {t_mlp:.1f}s"
+        f"(Treino={mlp_train:.4f}) | best_epoch={mlp_best_model.best_epoch_} | params={mlp_search.best_params_} | {t_mlp:.1f}s"
     )
 
     # 7. Ensemble Bagging: Random Forest (CPU)
@@ -593,17 +614,19 @@ def train_and_select_models(
         },
         scoring="average_precision",
         cv=cv,
+        return_train_score=True,
         n_jobs=cpu_jobs,
         refit=True,
     )
     rf_search.fit(X_dev, y_dev)
     t_rf = time.perf_counter() - t0
-    rf_folds, rf_std, rf_cv_df = _extract_search_metadata(rf_search, "RandomForest")
+    rf_folds, rf_std, rf_train, rf_cv_df = _extract_search_metadata(rf_search, "RandomForest")
     search_frames.append(rf_cv_df)
     results["RandomForest"] = {
         "family": "Ensemble (Bagging)",
         "estimator": rf_search.best_estimator_,
         "best_params": rf_search.best_params_,
+        "train_pr_auc": rf_train,
         "cv_pr_auc": float(rf_search.best_score_),
         "cv_pr_auc_std": rf_std,
         "cv_fold_scores": rf_folds,
@@ -613,7 +636,7 @@ def train_and_select_models(
     }
     print(
         f"[7/8] RandomForest (CPU)        | CV PR-AUC = {rf_search.best_score_:.4f} ± {rf_std:.4f} "
-        f"| params={rf_search.best_params_} | {t_rf:.1f}s"
+        f"(Treino={rf_train:.4f}) | params={rf_search.best_params_} | {t_rf:.1f}s"
     )
 
     # 8. Ensemble Boosting: XGBoost (CUDA GPU com fallback CPU)
@@ -629,14 +652,15 @@ def train_and_select_models(
             )
         ),
         param_distributions={
-            "model__n_estimators": [100, 300, 500],
-            "model__learning_rate": [0.01, 0.05, 0.1],
+            "model__n_estimators": [100, 300, 500, 700],
+            "model__learning_rate": [0.005, 0.01, 0.05, 0.1],
             "model__max_depth": [3, 5, 7],
             "model__subsample": [0.8, 1.0],
         },
-        n_iter=24,
+        n_iter=28,
         scoring="average_precision",
         cv=cv,
+        return_train_score=True,
         n_jobs=gpu_jobs,
         random_state=RANDOM_SEED,
         refit=True,
@@ -644,12 +668,13 @@ def train_and_select_models(
     xgb_search.fit(X_dev, y_dev)
     _sync_if_cuda(True)
     t_xgb = time.perf_counter() - t0
-    xgb_folds, xgb_std, xgb_cv_df = _extract_search_metadata(xgb_search, "XGBoost")
+    xgb_folds, xgb_std, xgb_train, xgb_cv_df = _extract_search_metadata(xgb_search, "XGBoost")
     search_frames.append(xgb_cv_df)
     results["XGBoost"] = {
         "family": "Ensemble (Boosting)",
         "estimator": xgb_search.best_estimator_,
         "best_params": xgb_search.best_params_,
+        "train_pr_auc": xgb_train,
         "cv_pr_auc": float(xgb_search.best_score_),
         "cv_pr_auc_std": xgb_std,
         "cv_fold_scores": xgb_folds,
@@ -659,7 +684,7 @@ def train_and_select_models(
     }
     print(
         f"[8/8] XGBoost ({DEVICE.upper():4s})            | CV PR-AUC = {xgb_search.best_score_:.4f} ± {xgb_std:.4f} "
-        f"| params={xgb_search.best_params_} | {t_xgb:.1f}s"
+        f"(Treino={xgb_train:.4f}) | params={xgb_search.best_params_} | {t_xgb:.1f}s"
     )
 
     fold_rows: list[dict[str, Any]] = []
@@ -669,6 +694,7 @@ def train_and_select_models(
                 "modelo": model_name,
                 "familia": info["family"],
                 "dispositivo": info["device"],
+                "train_pr_auc": round(float(info.get("train_pr_auc", float("nan"))), 6),
                 "cv_pr_auc": round(info["cv_pr_auc"], 6),
                 "cv_pr_auc_std": round(info["cv_pr_auc_std"], 6),
                 "tempo_busca_s": round(info["search_time_s"], 2),
@@ -858,6 +884,7 @@ def plot_bias_variance_curves(
 def plot_boosting_sensitivity(
     X_dev: pd.DataFrame,
     y_dev: pd.Series,
+    max_depth: int = 5,
     save_path: Path | str = FIGURES_DIR / "fig3_sensibilidade_boosting.png",
 ) -> Path:
     """Gera curvas de sensibilidade do XGBoost variando M em [50, 500] e eta em {0.01, 0.05, 0.1}."""
@@ -867,7 +894,10 @@ def plot_boosting_sensitivity(
     etas = [0.01, 0.05, 0.1]
     colors = {0.01: "#2b5c8f", 0.05: "#1b9e77", 0.1: "#d95f02"}
 
-    print("\n[Figura 3] Calculando sensibilidade do XGBoost (M em [50, 500], eta em {0.01, 0.05, 0.1})...")
+    print(
+        f"\n[Figura 3] Calculando sensibilidade do XGBoost (max_depth={max_depth}, "
+        "M em [50, 500], eta em {0.01, 0.05, 0.1})..."
+    )
     metrics_by_eta: dict[float, dict[str, np.ndarray]] = {}
 
     for eta in etas:
@@ -889,7 +919,7 @@ def plot_boosting_sensitivity(
             clf = XGBClassifier(
                 n_estimators=max(m_values),
                 learning_rate=eta,
-                max_depth=5,
+                max_depth=max_depth,
                 subsample=0.8,
                 tree_method="hist",
                 device=DEVICE,
@@ -969,7 +999,8 @@ def plot_boosting_sensitivity(
     axes[1].legend(fontsize=9.5, loc="upper right")
 
     fig.suptitle(
-        f"Sensibilidade do XGBoost ({DEVICE.upper()}): Taxa de Aprendizado (η) vs. Número de Árvores (M)",
+        f"Sensibilidade do XGBoost ({DEVICE.upper()}, max_depth={max_depth}): "
+        f"Taxa de Aprendizado (η) vs. Número de Árvores (M)",
         fontsize=14,
         fontweight="bold",
         y=0.99,
@@ -984,15 +1015,319 @@ def plot_boosting_sensitivity(
     return save_path
 
 
+def _signed_log1p(X: np.ndarray) -> np.ndarray:
+    """Transformação logarítmica com sinal para variáveis monetárias com valores negativos."""
+    X_arr = np.asarray(X, dtype=np.float64)
+    return (np.sign(X_arr) * np.log1p(np.abs(X_arr))).astype(np.float32)
+
+
+def _to_float32_local(X: np.ndarray) -> np.ndarray:
+    return np.asarray(X, dtype=np.float32)
+
+
+def run_variance_and_rho_analysis(
+    X_dev: pd.DataFrame,
+    y_dev: pd.Series,
+    n_bootstrap: int = 20,
+    save_dir: Path | str = METRICS_DIR,
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Mede diretamente correlação par a par (rho) via max_features e variância via bootstrap."""
+    set_global_seed(RANDOM_SEED)
+    save_dir = Path(save_dir)
+    save_dir.mkdir(parents=True, exist_ok=True)
+
+    cv = get_cv_splitter(n_splits=5, random_state=RANDOM_SEED)
+    cpu_jobs = get_n_jobs(is_gpu_estimator=False)
+
+    # Parte 1: Efeito de max_features na correlação par a par (rho) entre árvores no Random Forest
+    print("\n[Diagnóstico Mecanístico] Variando max_features para estimar correlação par a par (rho)...")
+    X_tr_int, X_va_int, y_tr_int, y_va_int = train_test_split(
+        X_dev, y_dev, test_size=0.20, stratify=y_dev, random_state=RANDOM_SEED
+    )
+    prep_int = build_preprocessor()
+    X_tr_p = prep_int.fit_transform(X_tr_int)
+    X_va_p = prep_int.transform(X_va_int)
+    y_tr_arr = y_tr_int.to_numpy().astype(int)
+    y_va_arr = y_va_int.to_numpy().astype(int)
+
+    rho_rows: list[dict[str, Any]] = []
+    mf_specs: list[tuple[str, Any]] = [
+        ("0.10 (2 atribs.)", 0.10),
+        ("sqrt (5 atribs.)", "sqrt"),
+        ("0.50 (13 atribs.)", 0.50),
+        ("0.75 (19 atribs.)", 0.75),
+        ("1.00 (Bagging puro)", 1.0),
+    ]
+    for label, mf in mf_specs:
+        pipe_rf = _make_pipeline(
+            RandomForestClassifier(
+                n_estimators=150,
+                max_depth=10,
+                max_features=mf,
+                random_state=RANDOM_SEED,
+                n_jobs=1,
+            )
+        )
+        cv_res = cross_validate(
+            pipe_rf,
+            X_dev,
+            y_dev,
+            cv=cv,
+            scoring=["average_precision", "neg_log_loss"],
+            n_jobs=cpu_jobs,
+        )
+        # Estima correlação média par a par (rho) entre árvores no holdout interno
+        rf_fit = RandomForestClassifier(
+            n_estimators=60,
+            max_depth=10,
+            max_features=mf,
+            random_state=RANDOM_SEED,
+            n_jobs=cpu_jobs,
+        )
+        rf_fit.fit(X_tr_p, y_tr_arr)
+        tree_preds = np.column_stack([t.predict_proba(X_va_p)[:, 1] for t in rf_fit.estimators_])
+        corr_mat = np.corrcoef(tree_preds, rowvar=False)
+        triu_idx = np.triu_indices_from(corr_mat, k=1)
+        mean_rho = float(np.nanmean(corr_mat[triu_idx]))
+        mean_tree_var = float(np.mean(np.var(tree_preds, axis=0)))
+        ens_pred = tree_preds.mean(axis=1)
+        ens_var = float(np.var(ens_pred))
+
+        rho_rows.append(
+            {
+                "max_features": label,
+                "cv_pr_auc": round(float(np.mean(cv_res["test_average_precision"])), 4),
+                "cv_log_loss": round(float(-np.mean(cv_res["test_neg_log_loss"])), 4),
+                "mean_pairwise_rho": round(mean_rho, 4),
+                "mean_tree_var": round(mean_tree_var, 5),
+                "ensemble_pred_var": round(ens_var, 5),
+            }
+        )
+        print(
+            f"  • RF max_features={label:20s} | CV PR-AUC={rho_rows[-1]['cv_pr_auc']:.4f} "
+            f"| CV LogLoss={rho_rows[-1]['cv_log_loss']:.4f} | rho={mean_rho:.4f}"
+        )
+
+    rho_df = pd.DataFrame(rho_rows)
+    rho_path = save_dir / "rf_rho_analysis.csv"
+    rho_df.to_csv(rho_path, index=False)
+    print(f"[Salvo] {rho_path}")
+
+    # Parte 2: Decomposição direta de variância preditiva via B reamostras bootstrap em X_dev
+    print(f"\n[Diagnóstico Mecanístico] Decomposição direta de variância via B={n_bootstrap} bootstraps...")
+    rng = np.random.default_rng(RANDOM_SEED)
+    n_tr = len(X_tr_p)
+    boot_indices = [rng.integers(0, n_tr, size=n_tr) for _ in range(n_bootstrap)]
+
+    model_factories = {
+        "LogReg_L2": lambda s: LogisticRegression(C=0.1, l1_ratio=0.0, max_iter=1000, random_state=s),
+        "CART_Sem_Poda": lambda s: DecisionTreeClassifier(max_depth=None, random_state=s),
+        "CART_Podada": lambda s: DecisionTreeClassifier(max_depth=12, min_samples_leaf=100, random_state=s),
+        "Bagging_Puro (mf=1.0)": lambda s: RandomForestClassifier(
+            n_estimators=100, max_depth=10, max_features=1.0, random_state=s, n_jobs=cpu_jobs
+        ),
+        "RandomForest (mf=sqrt)": lambda s: RandomForestClassifier(
+            n_estimators=100, max_depth=10, max_features="sqrt", random_state=s, n_jobs=cpu_jobs
+        ),
+        "XGBoost": lambda s: XGBClassifier(
+            n_estimators=300,
+            learning_rate=0.01,
+            max_depth=7,
+            subsample=0.8,
+            tree_method="hist",
+            device=DEVICE,
+            eval_metric="aucpr",
+            random_state=s,
+        ),
+    }
+
+    var_rows: list[dict[str, Any]] = []
+    for name, factory in model_factories.items():
+        preds_mat = np.empty((n_bootstrap, len(X_va_p)), dtype=np.float64)
+        for b, idx in enumerate(boot_indices):
+            est = factory(RANDOM_SEED + b)
+            est.fit(X_tr_p[idx], y_tr_arr[idx])
+            preds_mat[b] = est.predict_proba(X_va_p)[:, 1]
+
+        mean_pred = preds_mat.mean(axis=0)
+        mean_brier = float(np.mean((preds_mat - y_va_arr[None, :]) ** 2))
+        bias_noise_sq = float(np.mean((mean_pred - y_va_arr) ** 2))
+        pred_variance = float(np.mean(np.var(preds_mat, axis=0)))
+        var_share_pct = (pred_variance / mean_brier * 100.0) if mean_brier > 0 else 0.0
+
+        var_rows.append(
+            {
+                "modelo": name,
+                "brier_medio": round(mean_brier, 5),
+                "erro_media_bias_ruido": round(bias_noise_sq, 5),
+                "variancia_preditiva": round(pred_variance, 5),
+                "fracao_variancia_pct": round(var_share_pct, 2),
+            }
+        )
+        print(
+            f"  • {name:24s} | Brier={mean_brier:.5f} | Bias²+Ruído={bias_noise_sq:.5f} "
+            f"| Var(p̂)={pred_variance:.5f} ({var_share_pct:.2f}%)"
+        )
+
+    var_df = pd.DataFrame(var_rows)
+    var_path = save_dir / "bootstrap_variance_decomp.csv"
+    var_df.to_csv(var_path, index=False)
+    print(f"[Salvo] {var_path}")
+    return rho_df, var_df
+
+
+def run_linear_encoding_ablation(
+    X_dev: pd.DataFrame,
+    y_dev: pd.Series,
+    X_test: pd.DataFrame,
+    y_test: pd.Series,
+    save_dir: Path | str = METRICS_DIR,
+) -> pd.DataFrame:
+    """Ablação de representação para LogReg_L2: PAY_x ordinal vs. one-hot e signed-log monetário."""
+    set_global_seed(RANDOM_SEED)
+    save_dir = Path(save_dir)
+    save_dir.mkdir(parents=True, exist_ok=True)
+    cv = get_cv_splitter(n_splits=5, random_state=RANDOM_SEED)
+    cpu_jobs = get_n_jobs(is_gpu_estimator=False)
+
+    monetary_cols = [c for c in CONTINUOUS_FEATURES if c != "AGE"]
+    age_col = ["AGE"]
+
+    prep_onehot = Pipeline(
+        steps=[
+            (
+                "ct",
+                ColumnTransformer(
+                    transformers=[
+                        ("continuous", StandardScaler(), CONTINUOUS_FEATURES),
+                        (
+                            "categorical_and_pay",
+                            OneHotEncoder(
+                                drop="first",
+                                handle_unknown="ignore",
+                                sparse_output=False,
+                                dtype=np.float32,
+                            ),
+                            CATEGORICAL_FEATURES + ORDINAL_FEATURES,
+                        ),
+                    ],
+                    remainder="drop",
+                    sparse_threshold=0.0,
+                ),
+            ),
+            ("to_f32", FunctionTransformer(_to_float32_local)),
+        ]
+    )
+
+    prep_onehot_log = Pipeline(
+        steps=[
+            (
+                "ct",
+                ColumnTransformer(
+                    transformers=[
+                        (
+                            "monetary",
+                            Pipeline(
+                                steps=[
+                                    ("slog", FunctionTransformer(_signed_log1p)),
+                                    ("scaler", StandardScaler()),
+                                ]
+                            ),
+                            monetary_cols,
+                        ),
+                        ("age", StandardScaler(), age_col),
+                        (
+                            "categorical_and_pay",
+                            OneHotEncoder(
+                                drop="first",
+                                handle_unknown="ignore",
+                                sparse_output=False,
+                                dtype=np.float32,
+                            ),
+                            CATEGORICAL_FEATURES + ORDINAL_FEATURES,
+                        ),
+                    ],
+                    remainder="drop",
+                    sparse_threshold=0.0,
+                ),
+            ),
+            ("to_f32", FunctionTransformer(_to_float32_local)),
+        ]
+    )
+
+    variants = [
+        ("LogReg_L2 (Baseline PAY Ordinal)", build_preprocessor()),
+        ("LogReg_L2 (PAY One-Hot)", prep_onehot),
+        ("LogReg_L2 (PAY One-Hot + SignedLog1p)", prep_onehot_log),
+    ]
+
+    print("\n[Ablação de Representação Linear] Comparando codificação de PAY_x e escala monetária...")
+    y_test_arr = y_test.to_numpy().astype(int)
+    tau_bayes = 1.0 / 6.0
+    rows: list[dict[str, Any]] = []
+
+    for label, prep in variants:
+        pipe = Pipeline(
+            steps=[
+                ("preprocessor", prep),
+                ("model", LogisticRegression(l1_ratio=0.0, max_iter=1500, random_state=RANDOM_SEED)),
+            ]
+        )
+        search = GridSearchCV(
+            estimator=pipe,
+            param_grid={"model__C": [0.001, 0.01, 0.1, 1.0, 10.0]},
+            scoring="average_precision",
+            cv=cv,
+            n_jobs=cpu_jobs,
+            refit=True,
+        )
+        search.fit(X_dev, y_dev)
+        best_pipe = search.best_estimator_
+        n_feats = int(best_pipe.named_steps["preprocessor"].transform(X_dev.iloc[:5]).shape[1])
+
+        y_prob = np.clip(best_pipe.predict_proba(X_test)[:, 1], 1e-7, 1.0 - 1e-7)
+        y_pred_b = (y_prob >= tau_bayes).astype(int)
+        _, fp, fn, _ = confusion_matrix(y_test_arr, y_pred_b).ravel()
+        cost_bayes = int(5 * fn + 1 * fp)
+
+        row = {
+            "variante": label,
+            "dimensao_d_linha": n_feats,
+            "melhor_C": search.best_params_["model__C"],
+            "cv_pr_auc": round(float(search.best_score_), 4),
+            "test_pr_auc": round(float(average_precision_score(y_test_arr, y_prob)), 4),
+            "test_roc_auc": round(float(roc_auc_score(y_test_arr, y_prob)), 4),
+            "test_log_loss": round(float(log_loss(y_test_arr, y_prob)), 4),
+            "test_brier": round(float(brier_score_loss(y_test_arr, y_prob)), 4),
+            "custo_bayes_tau_1_6": cost_bayes,
+        }
+        rows.append(row)
+        print(
+            f"  • {label:38s} (d'={n_feats:2d}, C={row['melhor_C']}) | "
+            f"CV PR-AUC={row['cv_pr_auc']:.4f} | Teste PR-AUC={row['test_pr_auc']:.4f} | "
+            f"ROC-AUC={row['test_roc_auc']:.4f} | LogLoss={row['test_log_loss']:.4f} | "
+            f"Custo(τ*)={cost_bayes}"
+        )
+
+    ablation_df = pd.DataFrame(rows)
+    ablation_path = save_dir / "ablation_linear_encoding.csv"
+    ablation_df.to_csv(ablation_path, index=False)
+    print(f"[Salvo] {ablation_path}")
+    return ablation_df
+
+
 def run_phase2() -> dict[str, dict[str, Any]]:
     """Executa toda a Fase 2: busca de hiperparâmetros e gráficos de viés-variância/boosting."""
     print_device_info()
     df = load_and_clean_data(DATA_PATH)
-    X_dev, _, y_dev, _ = split_dev_test(df)
+    X_dev, X_test, y_dev, y_test = split_dev_test(df)
 
     results = train_and_select_models(X_dev, y_dev)
+    best_xgb_depth = int(results["XGBoost"]["best_params"].get("model__max_depth", 5))
     plot_bias_variance_curves(X_dev, y_dev)
-    plot_boosting_sensitivity(X_dev, y_dev)
+    plot_boosting_sensitivity(X_dev, y_dev, max_depth=best_xgb_depth)
+    run_variance_and_rho_analysis(X_dev, y_dev)
+    run_linear_encoding_ablation(X_dev, y_dev, X_test, y_test)
     return results
 
 

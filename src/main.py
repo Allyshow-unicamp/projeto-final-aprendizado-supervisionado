@@ -16,6 +16,8 @@ from src.evaluation import run_phase3
 from src.models import (
     plot_bias_variance_curves,
     plot_boosting_sensitivity,
+    run_linear_encoding_ablation,
+    run_variance_and_rho_analysis,
     train_and_select_models,
 )
 from src.preprocessing import (
@@ -57,10 +59,13 @@ def main() -> None:
         raise RuntimeError(f"Gate de Sanidade reprovado: {sanity['failures']}")
     plot_eda_sanity(df)
 
-    # Fase 2: Modelagem Base, Ensembles e Curvas de Viés-Variância / Boosting
+    # Fase 2: Modelagem Base, Ensembles, Curvas de Viés-Variância, ρ e Ablação de Representação
     models_results = train_and_select_models(X_dev=X_dev, y_dev=y_dev)
+    best_xgb_depth = int(models_results["XGBoost"]["best_params"].get("model__max_depth", 5))
     plot_bias_variance_curves(X_dev=X_dev, y_dev=y_dev)
-    plot_boosting_sensitivity(X_dev=X_dev, y_dev=y_dev)
+    plot_boosting_sensitivity(X_dev=X_dev, y_dev=y_dev, max_depth=best_xgb_depth)
+    run_variance_and_rho_analysis(X_dev=X_dev, y_dev=y_dev)
+    run_linear_encoding_ablation(X_dev=X_dev, y_dev=y_dev, X_test=X_test, y_test=y_test)
 
     # Fase 3: Avaliação no Teste Intocado, Risco de Bayes e Interpretabilidade
     phase3_summary = run_phase3(

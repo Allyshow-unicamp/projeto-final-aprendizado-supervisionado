@@ -15,8 +15,8 @@ import pandas as pd
 import seaborn as sns
 import torch
 from sklearn.base import clone
-from sklearn.calibration import calibration_curve
-from sklearn.inspection import PartialDependenceDisplay, permutation_importance
+from sklearn.calibration import CalibratedClassifierCV, calibration_curve
+from sklearn.inspection import PartialDependenceDisplay, partial_dependence, permutation_importance
 from sklearn.metrics import (
     average_precision_score,
     brier_score_loss,
@@ -131,7 +131,7 @@ def evaluate_models_on_test(
         _sync_cuda(is_gpu)
         train_time_s = time.perf_counter() - t0
 
-        # Warmup + medição de Latência de Inferência (ms) em X_test
+        # Warmup + medição de Latência de Inferência (ms) em X_test (lote de 6.000) e 1 cliente
         _ = est.predict_proba(X_test)[:, 1]
         _sync_cuda(is_gpu)
         inf_times_ms: list[float] = []
@@ -143,6 +143,18 @@ def evaluate_models_on_test(
             _sync_cuda(is_gpu)
             inf_times_ms.append((time.perf_counter() - ti0) * 1000.0)
         latency_ms = float(np.mean(inf_times_ms))
+
+        X_single = X_test.iloc[[0]]
+        _ = est.predict_proba(X_single)
+        _sync_cuda(is_gpu)
+        single_times_ms: list[float] = []
+        for _ in range(50):
+            _sync_cuda(is_gpu)
+            ts0 = time.perf_counter()
+            _ = est.predict_proba(X_single)
+            _sync_cuda(is_gpu)
+            single_times_ms.append((time.perf_counter() - ts0) * 1000.0)
+        single_latency_ms = float(np.mean(single_times_ms))
 
         y_prob = np.clip(y_prob, 1e-7, 1.0 - 1e-7)
         y_pred_05 = (y_prob >= 0.50).astype(int)
@@ -172,6 +184,7 @@ def evaluate_models_on_test(
                 "F1-Score IC95%": f"[{cis['F1-Score (0.50)'][0]:.4f}, {cis['F1-Score (0.50)'][1]:.4f}]",
                 "Tempo de Treino (s)": round(train_time_s, 3),
                 "Latência de Inferência (ms)": round(latency_ms, 2),
+                "Latência 1 Cliente (ms)": round(single_latency_ms, 2),
             }
         )
         test_probs[name] = y_prob
@@ -181,7 +194,7 @@ def evaluate_models_on_test(
             f"• {name:20s} ({info['device']:4s}) | "
             f"PR-AUC={pr_auc:.4f} [{cis['PR-AUC'][0]:.4f}, {cis['PR-AUC'][1]:.4f}] | "
             f"ROC-AUC={roc_auc:.4f} | LogLoss={ll:.4f} | Brier={brier:.4f} | "
-            f"Treino={train_time_s:.2f}s | Inf={latency_ms:.1f}ms"
+            f"Treino={train_time_s:.2f}s | Lote={latency_ms:.1f}ms | 1x={single_latency_ms:.2f}ms"
         )
 
     results_df = pd.DataFrame(rows).sort_values("PR-AUC", ascending=False).reset_index(drop=True)
@@ -251,6 +264,185 @@ def compute_bayes_decision(
     bayes_df.to_csv(csv_path, index=False)
     print(f"[Salvo] {csv_path}")
     return bayes_df
+
+
+def compute_paired_bootstrap(
+    test_probs: dict[str, np.ndarray],
+    y_test: pd.Series,
+    pairs: list[tuple[str, str]] | None = None,
+    n_bootstrap: int = 1000,
+    seed: int = RANDOM_SEED,
+    save_dir: Path | str = METRICS_DIR,
+) -> pd.DataFrame:
+    """Executa Bootstrap pareado da diferença entre pares de modelos no teste intocado."""
+    y_true = y_test.to_numpy().astype(int)
+    n = len(y_true)
+    rng = np.random.default_rng(seed)
+
+    if pairs is None:
+        pairs = [
+            ("XGBoost", "RandomForest"),
+            ("XGBoost", "MLP_PyTorch"),
+            ("XGBoost", "CART_Podada"),
+            ("XGBoost", "LogReg_L2"),
+            ("RandomForest", "CART_Podada"),
+            ("RandomForest", "LogReg_L2"),
+        ]
+    pairs = [(a, b) for a, b in pairs if a in test_probs and b in test_probs]
+
+    # Gera reamostras idênticas para todos os pares (comparação pareada)
+    boot_indices: list[np.ndarray] = []
+    while len(boot_indices) < n_bootstrap:
+        idx = rng.integers(0, n, size=n)
+        yt = y_true[idx]
+        if yt.min() != yt.max():
+            boot_indices.append(idx)
+
+    rows: list[dict[str, Any]] = []
+    print("\n" + "=" * 72)
+    print(f"BOOTSTRAP PAREADO DE DIFERENÇAS NO TESTE (B = {n_bootstrap} reamostras idênticas)")
+    print("=" * 72)
+
+    for m_a, m_b in pairs:
+        pa = test_probs[m_a]
+        pb = test_probs[m_b]
+        ya_b = (pa >= BAYES_THRESHOLD).astype(int)
+        yb_b = (pb >= BAYES_THRESHOLD).astype(int)
+
+        def _cost(yt: np.ndarray, yp: np.ndarray) -> float:
+            fp = np.sum((yp == 1) & (yt == 0))
+            fn = np.sum((yp == 0) & (yt == 1))
+            return float(COST_FN * fn + COST_FP * fp)
+
+        obs_deltas = {
+            "PR-AUC": float(average_precision_score(y_true, pa) - average_precision_score(y_true, pb)),
+            "ROC-AUC": float(roc_auc_score(y_true, pa) - roc_auc_score(y_true, pb)),
+            "Log-Loss": float(log_loss(y_true, pa) - log_loss(y_true, pb)),
+            "Custo_Bayes": float(_cost(y_true, ya_b) - _cost(y_true, yb_b)),
+        }
+
+        boot_deltas = {k: np.empty(n_bootstrap, dtype=np.float64) for k in obs_deltas}
+        for i, idx in enumerate(boot_indices):
+            yt = y_true[idx]
+            boot_deltas["PR-AUC"][i] = average_precision_score(yt, pa[idx]) - average_precision_score(yt, pb[idx])
+            boot_deltas["ROC-AUC"][i] = roc_auc_score(yt, pa[idx]) - roc_auc_score(yt, pb[idx])
+            boot_deltas["Log-Loss"][i] = log_loss(yt, pa[idx], labels=[0, 1]) - log_loss(yt, pb[idx], labels=[0, 1])
+            boot_deltas["Custo_Bayes"][i] = _cost(yt, ya_b[idx]) - _cost(yt, yb_b[idx])
+
+        for metric, delta_obs in obs_deltas.items():
+            arr = boot_deltas[metric]
+            lo, hi = np.percentile(arr, [2.5, 97.5])
+            p_pos = float(np.mean(arr >= 0.0))
+            p_neg = float(np.mean(arr <= 0.0))
+            p_val = float(min(1.0, 2.0 * min(p_pos, p_neg)))
+            sig = "Sim" if (lo > 0.0 or hi < 0.0) else "Não"
+            rows.append(
+                {
+                    "Comparacao": f"{m_a} - {m_b}",
+                    "Metrica": metric,
+                    "Delta": round(delta_obs, 4),
+                    "IC95_Lo": round(float(lo), 4),
+                    "IC95_Hi": round(float(hi), 4),
+                    "p_valor_emp": round(p_val, 4),
+                    "Significativo_95": sig,
+                }
+            )
+            if metric in {"PR-AUC", "Custo_Bayes"}:
+                print(
+                    f"  • {m_a} - {m_b:12s} | {metric:11s}: Δ={delta_obs:+.4f} "
+                    f"[{lo:+.4f}, {hi:+.4f}] | p={p_val:.4f} | Sig={sig}"
+                )
+
+    paired_df = pd.DataFrame(rows)
+    save_dir = Path(save_dir)
+    save_dir.mkdir(parents=True, exist_ok=True)
+    csv_path = save_dir / "paired_bootstrap.csv"
+    paired_df.to_csv(csv_path, index=False)
+    print(f"[Salvo] {csv_path}")
+    return paired_df
+
+
+def _compute_ece(
+    y_true: np.ndarray,
+    y_prob: np.ndarray,
+    n_bins: int = 10,
+    strategy: str = "quantile",
+) -> float:
+    """Calcula Expected Calibration Error (ECE) com bins por quantis ou uniformes."""
+    if strategy == "quantile":
+        edges = np.quantile(y_prob, np.linspace(0.0, 1.0, n_bins + 1))
+        edges[0] = 0.0
+        edges[-1] = 1.0
+        edges = np.unique(edges)
+    else:
+        edges = np.linspace(0.0, 1.0, n_bins + 1)
+
+    ece = 0.0
+    n = len(y_true)
+    for idx in range(len(edges) - 1):
+        lo, hi = edges[idx], edges[idx + 1]
+        if idx == len(edges) - 2:
+            mask = (y_prob >= lo) & (y_prob <= hi)
+        else:
+            mask = (y_prob >= lo) & (y_prob < hi)
+        cnt = int(np.sum(mask))
+        if cnt == 0:
+            continue
+        acc_bin = float(np.mean(y_true[mask]))
+        conf_bin = float(np.mean(y_prob[mask]))
+        ece += (cnt / n) * abs(acc_bin - conf_bin)
+    return float(ece)
+
+
+def compute_cost_sensitivity(
+    test_probs: dict[str, np.ndarray],
+    y_test: pd.Series,
+    ratios: tuple[float, ...] = (2.0, 3.0, 5.0, 10.0),
+    save_dir: Path | str = METRICS_DIR,
+) -> pd.DataFrame:
+    """Analisa sensibilidade do custo esperado sob diferentes razões C_FN / C_FP."""
+    y_true = y_test.to_numpy().astype(int)
+    models_to_check = [m for m in ["XGBoost", "RandomForest", "MLP_PyTorch", "LogReg_L2"] if m in test_probs]
+    rows: list[dict[str, Any]] = []
+
+    print("\n" + "=" * 72)
+    print("SENSIBILIDADE DA MATRIZ DE CUSTOS (C_FN / C_FP em {2, 3, 5, 10})")
+    print("=" * 72)
+    for ratio in ratios:
+        tau_opt = 1.0 / (1.0 + ratio)
+        for name in models_to_check:
+            probs = test_probs[name]
+            pred_std = (probs >= 0.50).astype(int)
+            pred_opt = (probs >= tau_opt).astype(int)
+            _, fp_s, fn_s, _ = confusion_matrix(y_true, pred_std).ravel()
+            _, fp_o, fn_o, _ = confusion_matrix(y_true, pred_opt).ravel()
+            cost_std = float(ratio * fn_s + 1.0 * fp_s)
+            cost_opt = float(ratio * fn_o + 1.0 * fp_o)
+            red_pct = ((cost_std - cost_opt) / cost_std) * 100.0
+            rows.append(
+                {
+                    "Razao_CFN_CFP": int(ratio),
+                    "tau_otimo": round(tau_opt, 4),
+                    "Modelo": name,
+                    "Custo_tau_050": int(cost_std),
+                    "Custo_tau_otimo": int(cost_opt),
+                    "Custo_Medio_otimo": round(cost_opt / len(y_true), 4),
+                    "Reducao_pct": round(red_pct, 2),
+                }
+            )
+            if name in {"XGBoost", "LogReg_L2"}:
+                print(
+                    f"  • Razão {int(ratio):2d}:1 (τ*={tau_opt:.4f}) | {name:12s} | "
+                    f"Custo(0.50)={cost_std:5.0f} -> Custo(τ*)={cost_opt:5.0f} (-{red_pct:.2f}%)"
+                )
+
+    sens_df = pd.DataFrame(rows)
+    save_dir = Path(save_dir)
+    save_dir.mkdir(parents=True, exist_ok=True)
+    csv_path = save_dir / "cost_sensitivity.csv"
+    sens_df.to_csv(csv_path, index=False)
+    print(f"[Salvo] {csv_path}")
+    return sens_df
 
 
 def plot_roc_pr_curves(
@@ -329,11 +521,12 @@ def plot_calibration_and_bayes_risk(
     X_test: pd.DataFrame,
     y_test: pd.Series,
     save_path: Path | str = FIGURES_DIR / "fig5_calibracao_risco_bayes.png",
-) -> Path:
-    """Gera Reliability Diagram (pré/pós Platt Scaling) e Custo Financeiro vs. Limiar."""
+    metrics_dir: Path | str = METRICS_DIR,
+) -> tuple[Path, pd.DataFrame]:
+    """Gera Reliability Diagram (quantis + histograma + ECE + Platt vs. Isotônica) e Custo vs. Limiar."""
     y_true = y_test.to_numpy().astype(int)
 
-    # Ajusta LinearSVC não calibrado com o mesmo melhor C para comparação pré/pós Platt Scaling
+    # Ajusta LinearSVC não calibrado e calibrado via Regressão Isotônica com mesmo melhor C
     best_svc_c = models_results["LinearSVC_Calibrado"]["best_params"].get(
         "model__estimator__C", 1.0
     )
@@ -345,40 +538,121 @@ def plot_calibration_and_bayes_risk(
     )
     raw_svc_pipe.fit(X_dev, y_dev)
     raw_margins = raw_svc_pipe.decision_function(X_test)
-    # Mapeamento sigmoide direto (sem ajuste de Platt) apenas para projetar margens em [0, 1]
-    raw_svc_scores = 1.0 / (1.0 + np.exp(-raw_margins))
+    # Projeção sigmoide sem escala (apenas para demonstrar que margens brutas não são probabilidades)
+    raw_svc_scores = np.clip(1.0 / (1.0 + np.exp(-raw_margins)), 1e-7, 1.0 - 1e-7)
+
+    iso_svc_pipe = Pipeline(
+        steps=[
+            ("preprocessor", build_preprocessor()),
+            (
+                "model",
+                CalibratedClassifierCV(
+                    estimator=LinearSVC(C=best_svc_c, random_state=RANDOM_SEED, max_iter=3000),
+                    method="isotonic",
+                    cv=5,
+                ),
+            ),
+        ]
+    )
+    iso_svc_pipe.fit(X_dev, y_dev)
+    iso_svc_scores = np.clip(iso_svc_pipe.predict_proba(X_test)[:, 1], 1e-7, 1.0 - 1e-7)
+
+    # Salva tabela de calibração quantitativa (ECE por quantis, ECE uniforme, Brier, Log-Loss)
+    ece_models: list[tuple[str, np.ndarray]] = [
+        ("XGBoost", test_probs["XGBoost"]),
+        ("RandomForest", test_probs["RandomForest"]),
+        ("MLP_PyTorch", test_probs["MLP_PyTorch"]),
+        ("CART_Podada", test_probs["CART_Podada"]),
+        ("LogReg_L2", test_probs["LogReg_L2"]),
+        ("LinearSVC (Platt Scaling)", test_probs["LinearSVC_Calibrado"]),
+        ("LinearSVC (Isotônica)", iso_svc_scores),
+        ("LinearSVC (σ(s) sem escala)", raw_svc_scores),
+    ]
+    ece_rows: list[dict[str, Any]] = []
+    print("\n" + "=" * 72)
+    print("CALIBRAÇÃO QUANTITATIVA NO CONJUNTO DE TESTE (ECE, BRIER, LOG-LOSS)")
+    print("=" * 72)
+    for m_label, m_probs in ece_models:
+        ece_q = _compute_ece(y_true, m_probs, n_bins=10, strategy="quantile")
+        ece_u = _compute_ece(y_true, m_probs, n_bins=10, strategy="uniform")
+        brier = float(brier_score_loss(y_true, m_probs))
+        ll = float(log_loss(y_true, m_probs))
+        ece_rows.append(
+            {
+                "Modelo": m_label,
+                "ECE_Quantil_10": round(ece_q, 4),
+                "ECE_Uniforme_10": round(ece_u, 4),
+                "Brier_Score": round(brier, 4),
+                "Log_Loss": round(ll, 4),
+            }
+        )
+        print(
+            f"  • {m_label:28s} | ECE(quantil)={ece_q:.4f} | ECE(unif)={ece_u:.4f} "
+            f"| Brier={brier:.4f} | LogLoss={ll:.4f}"
+        )
+
+    ece_df = pd.DataFrame(ece_rows)
+    metrics_dir = Path(metrics_dir)
+    metrics_dir.mkdir(parents=True, exist_ok=True)
+    ece_path = metrics_dir / "calibration_ece.csv"
+    ece_df.to_csv(ece_path, index=False)
+    print(f"[Salvo] {ece_path}")
 
     sns.set_theme(style="whitegrid", font_scale=1.05)
-    fig, axes = plt.subplots(1, 2, figsize=(16, 6.5))
+    fig, axes = plt.subplots(1, 2, figsize=(16, 6.6))
 
-    # Painel (a): Reliability Diagram
+    # Painel (a): Reliability Diagram com 10 bins por quantis (~600 clientes/bin) + histograma
     cal_curves = [
         ("XGBoost", test_probs["XGBoost"], "#2b5c8f", "o", "-"),
-        ("Regressão Logística L2", test_probs["LogReg_L2"], "#1b9e77", "s", "-"),
-        ("LinearSVC (Pós Platt Scaling)", test_probs["LinearSVC_Calibrado"], "#7570b3", "^", "-"),
-        ("LinearSVC (Pré-Calibração)", raw_svc_scores, "#d95f02", "x", "--"),
+        ("RandomForest", test_probs["RandomForest"], "#1b9e77", "D", "-"),
+        ("LogReg_L2", test_probs["LogReg_L2"], "#d95f02", "s", "--"),
+        ("LinearSVC (Platt)", test_probs["LinearSVC_Calibrado"], "#7570b3", "^", "-"),
+        ("LinearSVC (Isotônica)", iso_svc_scores, "#e7298a", "v", "-."),
     ]
+
+    ax0_hist = axes[0].twinx()
+    ax0_hist.hist(
+        test_probs["XGBoost"],
+        bins=25,
+        range=(0, 1),
+        color="#2b5c8f",
+        alpha=0.12,
+        edgecolor="none",
+        density=False,
+    )
+    ax0_hist.set_ylabel("Contagem de Clientes (XGBoost)", fontsize=10, color="#666666")
+    ax0_hist.tick_params(axis="y", labelsize=9, colors="#666666")
+    ax0_hist.set_ylim(0, len(y_true) * 0.55)
+    ax0_hist.grid(False)
 
     axes[0].plot([0, 1], [0, 1], "k:", linewidth=1.4, label="Perfeitamente Calibrado")
     for label, probs, color, marker, ls in cal_curves:
-        frac_pos, mean_pred = calibration_curve(y_true, probs, n_bins=10, strategy="uniform")
+        frac_pos, mean_pred = calibration_curve(y_true, probs, n_bins=10, strategy="quantile")
         brier = brier_score_loss(y_true, probs)
+        ece_q = _compute_ece(y_true, probs, n_bins=10, strategy="quantile")
         axes[0].plot(
             mean_pred,
             frac_pos,
             marker=marker,
+            markersize=5.5,
             linestyle=ls,
-            linewidth=2.1,
+            linewidth=2.0,
             color=color,
-            label=f"{label} (Brier = {brier:.4f})",
+            label=f"{label} (Brier={brier:.4f}, ECE={ece_q:.4f})",
         )
 
-    axes[0].set_title("(a) Diagrama de Confiabilidade (Calibração Probabilística)", fontsize=13, fontweight="bold")
-    axes[0].set_xlabel("Probabilidade Predita Média", fontsize=12)
+    axes[0].set_title(
+        "(a) Diagrama de Confiabilidade (10 Bins por Quantis, ~600 clientes/bin)",
+        fontsize=12.5,
+        fontweight="bold",
+    )
+    axes[0].set_xlabel("Probabilidade Predita Média no Decil", fontsize=12)
     axes[0].set_ylabel("Fração Observada de Inadimplentes", fontsize=12)
     axes[0].set_xlim(-0.02, 1.02)
     axes[0].set_ylim(-0.02, 1.02)
-    axes[0].legend(fontsize=9.5, loc="upper left")
+    axes[0].legend(fontsize=8.6, loc="upper left", framealpha=0.92)
+    axes[0].set_zorder(ax0_hist.get_zorder() + 1)
+    axes[0].patch.set_visible(False)
 
     # Painel (b): Custo Financeiro Esperado vs. Limiar tau in [0.05, 0.80]
     taus = np.linspace(0.05, 0.80, 76)
@@ -424,15 +698,15 @@ def plot_calibration_and_bayes_risk(
     )
     axes[1].set_title(
         "(b) Custo Financeiro Esperado vs. Limiar de Decisão (C_FN=5, C_FP=1)",
-        fontsize=13,
+        fontsize=12.5,
         fontweight="bold",
     )
     axes[1].set_xlabel("Limiar de Decisão (τ)", fontsize=12)
     axes[1].set_ylabel("Custo Esperado por Cliente", fontsize=12)
-    axes[1].legend(fontsize=9.5, loc="upper left")
+    axes[1].legend(fontsize=9.2, loc="upper left")
 
     fig.suptitle(
-        "Calibração Probabilística e Decisão Ótima sob Risco de Bayes — Teste Intocado",
+        "Calibração Probabilística (Quantis + ECE) e Decisão Ótima sob Risco de Bayes — Teste Intocado",
         fontsize=14,
         fontweight="bold",
         y=0.99,
@@ -444,7 +718,7 @@ def plot_calibration_and_bayes_risk(
     fig.savefig(save_path, dpi=300, bbox_inches="tight")
     plt.close(fig)
     print(f"[Salvo] {save_path}")
-    return save_path
+    return save_path, ece_df
 
 
 def plot_interpretability_mdi_mda(
@@ -603,44 +877,52 @@ def plot_pdp_top_features(
     champion_name: str,
     X_test: pd.DataFrame,
     save_path: Path | str = FIGURES_DIR / "fig7_pdp_top_features.png",
-) -> Path:
-    """Gera Partial Dependence Plots (PDP + ICE) das 2 variáveis mais influentes."""
+    metrics_dir: Path | str = METRICS_DIR,
+) -> tuple[Path, dict[str, Any]]:
+    """Gera Partial Dependence Plots (PDP + ICE) das 3 variáveis top-MDA e quantifica interações."""
     set_global_seed(RANDOM_SEED)
     champ_pipe = fitted_models[champion_name]
 
     # scikit-learn >= 1.8 exige float nas colunas numéricas usadas no PDP
+    pdp_features = ["PAY_0", "BILL_AMT1", "LIMIT_BAL"]
     X_test_pdp = X_test.copy()
-    for col in ["PAY_0", "LIMIT_BAL"]:
+    for col in pdp_features:
         X_test_pdp[col] = X_test_pdp[col].astype(np.float64)
 
-    sns.set_theme(style="whitegrid", font_scale=1.05)
-    fig, axes = plt.subplots(1, 2, figsize=(15, 6))
+    sns.set_theme(style="whitegrid", font_scale=1.02)
+    fig, axes = plt.subplots(1, 3, figsize=(18, 5.8))
 
     PartialDependenceDisplay.from_estimator(
         estimator=champ_pipe,
         X=X_test_pdp,
-        features=["PAY_0", "LIMIT_BAL"],
+        features=pdp_features,
         kind="both",
         subsample=500,
         grid_resolution=40,
+        percentiles=(0.01, 0.99),
         random_state=RANDOM_SEED,
         ax=axes,
         ice_lines_kw={"color": "#2b5c8f", "alpha": 0.06, "linewidth": 0.7},
-        pd_line_kw={"color": "#d95f02", "linewidth": 2.8, "label": "Dependência Parcial Média (PDP)"},
+        pd_line_kw={"color": "#d95f02", "linewidth": 2.8, "label": "PDP Médio"},
     )
 
-    axes[0].set_title("(a) PDP + ICE: Status de Pagamento Mais Recente (PAY_0)", fontsize=12.5, fontweight="bold")
-    axes[0].set_xlabel("PAY_0 (Meses de Atraso no Pagamento)", fontsize=11.5)
-    axes[0].set_ylabel("Probabilidade Predita de Inadimplência", fontsize=11.5)
-    axes[0].legend(fontsize=9.5, loc="upper left")
+    axes[0].set_title("(a) PAY_0 (1º MDA / 1º MDI)", fontsize=12, fontweight="bold")
+    axes[0].set_xlabel("PAY_0 (Status Pagamento Mês Recente)", fontsize=11)
+    axes[0].set_ylabel("Probabilidade Predita de Inadimplência", fontsize=11)
+    axes[0].legend(fontsize=9.2, loc="upper left")
 
-    axes[1].set_title("(b) PDP + ICE: Limite de Crédito Concedido (LIMIT_BAL)", fontsize=12.5, fontweight="bold")
-    axes[1].set_xlabel("LIMIT_BAL (Limite de Crédito em NT$)", fontsize=11.5)
-    axes[1].set_ylabel("Probabilidade Predita de Inadimplência", fontsize=11.5)
-    axes[1].legend(fontsize=9.5, loc="upper right")
+    axes[1].set_title("(b) BILL_AMT1 (2º MDA)", fontsize=12, fontweight="bold")
+    axes[1].set_xlabel("BILL_AMT1 (Fatura Mais Recente em NT$)", fontsize=11)
+    axes[1].set_ylabel("Probabilidade Predita de Inadimplência", fontsize=11)
+    axes[1].legend(fontsize=9.2, loc="upper right")
+
+    axes[2].set_title("(c) LIMIT_BAL (3º MDA)", fontsize=12, fontweight="bold")
+    axes[2].set_xlabel("LIMIT_BAL (Limite de Crédito em NT$)", fontsize=11)
+    axes[2].set_ylabel("Probabilidade Predita de Inadimplência", fontsize=11)
+    axes[2].legend(fontsize=9.2, loc="upper right")
 
     fig.suptitle(
-        f"Partial Dependence Plots (PDP) e Curvas ICE — Modelo Campeão ({champion_name})",
+        f"Partial Dependence Plots (PDP) e Curvas ICE — Top 3 MDA ({champion_name})",
         fontsize=14,
         fontweight="bold",
         y=0.99,
@@ -652,7 +934,64 @@ def plot_pdp_top_features(
     fig.savefig(save_path, dpi=300, bbox_inches="tight")
     plt.close(fig)
     print(f"[Salvo] {save_path}")
-    return save_path
+
+    # Diagnóstico quantitativo de interações: dispersão de curvas ICE centradas (c-ICE)
+    # e contraste de inclinação PDP de LIMIT_BAL / BILL_AMT1 condicionado a PAY_0 <= 0 vs PAY_0 >= 2
+    rng = np.random.default_rng(RANDOM_SEED)
+    sub_idx = rng.choice(len(X_test_pdp), size=min(500, len(X_test_pdp)), replace=False)
+    X_sub = X_test_pdp.iloc[sub_idx]
+
+    interaction_diag: dict[str, Any] = {"champion": champion_name, "features": {}}
+    for feat in pdp_features:
+        pd_res = partial_dependence(
+            champ_pipe,
+            X_sub,
+            features=[feat],
+            kind="both",
+            grid_resolution=25,
+            percentiles=(0.01, 0.99),
+        )
+        avg_curve = pd_res["average"][0]
+        indiv_curves = pd_res["individual"][0]  # (n_sub, n_grid)
+        # Curvas ICE centradas no ponto inicial da grade: se não houvesse interação, seriam idênticas (std=0)
+        c_ice = indiv_curves - indiv_curves[:, [0]]
+        c_ice_std_mean = float(np.mean(np.std(c_ice, axis=0)))
+        c_ice_std_max = float(np.max(np.std(c_ice, axis=0)))
+        pdp_range = float(np.max(avg_curve) - np.min(avg_curve))
+        interaction_diag["features"][feat] = {
+            "pdp_min": round(float(np.min(avg_curve)), 4),
+            "pdp_max": round(float(np.max(avg_curve)), 4),
+            "pdp_amplitude": round(pdp_range, 4),
+            "c_ice_std_medio": round(c_ice_std_mean, 4),
+            "c_ice_std_maximo": round(c_ice_std_max, 4),
+        }
+
+    # Contraste condicional de interação PAY_0 x LIMIT_BAL e PAY_0 x BILL_AMT1
+    mask_em_dia = X_test_pdp["PAY_0"] <= 0
+    mask_atraso = X_test_pdp["PAY_0"] >= 2
+    for feat in ["LIMIT_BAL", "BILL_AMT1"]:
+        grid_vals = np.quantile(X_test_pdp[feat], [0.10, 0.90])
+        deltas_by_regime: dict[str, float] = {}
+        for regime_name, mask in [("PAY_0<=0", mask_em_dia), ("PAY_0>=2", mask_atraso)]:
+            X_reg = X_test_pdp.loc[mask].copy()
+            X_lo = X_reg.copy()
+            X_hi = X_reg.copy()
+            X_lo[feat] = grid_vals[0]
+            X_hi[feat] = grid_vals[1]
+            p_lo = float(np.mean(champ_pipe.predict_proba(X_lo)[:, 1]))
+            p_hi = float(np.mean(champ_pipe.predict_proba(X_hi)[:, 1]))
+            deltas_by_regime[f"{regime_name}_p10"] = round(p_lo, 4)
+            deltas_by_regime[f"{regime_name}_p90"] = round(p_hi, 4)
+            deltas_by_regime[f"{regime_name}_delta"] = round(p_hi - p_lo, 4)
+        interaction_diag[f"interacao_PAY_0_x_{feat}"] = deltas_by_regime
+
+    metrics_dir = Path(metrics_dir)
+    metrics_dir.mkdir(parents=True, exist_ok=True)
+    diag_path = metrics_dir / "interaction_diagnostics.json"
+    with diag_path.open("w", encoding="utf-8") as f:
+        json.dump(interaction_diag, f, indent=2, ensure_ascii=False)
+    print(f"[Salvo] {diag_path}")
+    return save_path, interaction_diag
 
 
 def run_phase3(
@@ -671,6 +1010,14 @@ def run_phase3(
     if models_results is None:
         models_results = train_and_select_models(X_dev, y_dev)
 
+    # Seleção do modelo campeão ESTRITAMENTE pela validação cruzada em X_dev (teste intocado)
+    cv_ranking = sorted(
+        models_results.keys(),
+        key=lambda m: float(models_results[m]["cv_pr_auc"]),
+        reverse=True,
+    )
+    champion_name = str(cv_ranking[0])
+
     results_df, test_probs, fitted_models = evaluate_models_on_test(
         models_results=models_results,
         X_dev=X_dev,
@@ -680,21 +1027,25 @@ def run_phase3(
         n_bootstrap=1000,
     )
     bayes_df = compute_bayes_decision(test_probs=test_probs, y_test=y_test)
+    paired_df = compute_paired_bootstrap(test_probs=test_probs, y_test=y_test, n_bootstrap=1000)
+    cost_sens_df = compute_cost_sensitivity(test_probs=test_probs, y_test=y_test)
 
-    # Modelo campeão por PR-AUC no teste; para MDI, usa o melhor modelo com feature_importances_
-    champion_name = str(results_df.iloc[0]["Modelo"])
     mdi_model_name = next(
         (
             str(m)
-            for m in results_df["Modelo"]
+            for m in cv_ranking
             if hasattr(fitted_models[str(m)].named_steps["model"], "feature_importances_")
         ),
         None,
     )
-    print(f"\n[Modelo Campeão no Teste] {champion_name} (PR-AUC = {results_df.iloc[0]['PR-AUC']:.4f})")
+    champ_test_pr = float(results_df.loc[results_df["Modelo"] == champion_name, "PR-AUC"].iloc[0])
+    print(
+        f"\n[Modelo Campeão (Selecionado via 5-Fold CV em X_dev)] {champion_name} "
+        f"(CV PR-AUC = {models_results[champion_name]['cv_pr_auc']:.4f} | Teste PR-AUC = {champ_test_pr:.4f})"
+    )
 
     plot_roc_pr_curves(test_probs=test_probs, y_test=y_test)
-    plot_calibration_and_bayes_risk(
+    _, ece_df = plot_calibration_and_bayes_risk(
         test_probs=test_probs,
         models_results=models_results,
         X_dev=X_dev,
@@ -709,7 +1060,7 @@ def run_phase3(
         y_test=y_test,
         mdi_model_name=mdi_model_name,
     )
-    plot_pdp_top_features(
+    _, interaction_diag = plot_pdp_top_features(
         fitted_models=fitted_models,
         champion_name=champion_name,
         X_test=X_test,
@@ -720,6 +1071,10 @@ def run_phase3(
         "mdi_model": mdi_model_name,
         "test_results": results_df,
         "bayes_decision": bayes_df,
+        "paired_bootstrap": paired_df,
+        "cost_sensitivity": cost_sens_df,
+        "calibration_ece": ece_df,
+        "interaction_diagnostics": interaction_diag,
     }
 
 
